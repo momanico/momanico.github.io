@@ -993,7 +993,7 @@ window.__A=function(p){return window.__ASSETS[p]||p;};
    Transport: Firebase Anonymous Auth + Realtime Database.
 
    Data layout (web test build):
-     webrooms/{CODE}            { h: hostUid, t: createdAt, v: 'web1' }
+     webrooms/{CODE}            { h: hostUid, t: createdAt, v: "web1", g: goneAt (set by the server if the host drops) }
      webrooms/{CODE}/s/{n}      { u: friendUid, t }      seat n = 1..3 (friends)
      webrooms/{CODE}/u/{n}/{id} { l: line }              friend n -> host
      webrooms/{CODE}/d/{n}/{id} { l: line }              host -> friend n
@@ -1044,21 +1044,32 @@ window.__A=function(p){return window.__ASSETS[p]||p;};
   }
   function stopAll() {
     S.live = false;
-    clearTimeout(S.downT);
+    clearTimeout(S.downT); clearTimeout(S.awayT);
     S.offs.forEach(function (f) { try { f(); } catch (e) { } });
     Object.keys(S.seatOffs).forEach(function (k) { S.seatOffs[k].forEach(function (f) { try { f(); } catch (e) { } }); });
     S.offs = []; S.seatOffs = {};
   }
   function genCode() { var s = ''; for (var i = 0; i < 6; i++) s += ALPHA.charAt(Math.floor(Math.random() * ALPHA.length)); return s; }
 
-  function watchNet() {                            // host only: the room closes if the internet stays down
+  /* A phone pauses a page that is not on screen (another tab, WhatsApp to send the code).
+     So the room is not deleted when the host's connection drops: the server stamps it 'g' (gone at),
+     the stamp is cleared when the host is back, and friends give up only after AWAY_MS. */
+  var AWAY_MS = 3 * 60 * 1000, STALE_MS = 15 * 60 * 1000;
+  function armAway() { try { room('g').onDisconnect().set(TS()); } catch (e) { } }
+  function watchNet() {                            // host only
     listen(db.ref('.info/connected'), 'value', function (snap) {
-      if (snap.val() === true) { S.wasUp = true; clearTimeout(S.downT); }
-      else if (S.wasUp && S.live) {
+      if (snap.val() === true) {
         clearTimeout(S.downT);
-        S.downT = setTimeout(function () { if (S.live && S.role === 'host') emit({ type: 'online-down' }); }, 10000);
+        if (S.wasUp && S.live) { room('g').remove(); armAway(); }   // back again: re-arm for the next drop
+        S.wasUp = true;
+      } else if (S.wasUp && S.live) {
+        clearTimeout(S.downT);
+        S.downT = setTimeout(function () { if (S.live && S.role === 'host') emit({ type: 'online-down' }); }, 60000);
       }
     });
+  }
+  function serverNow() {
+    return db.ref('.info/serverTimeOffset').once('value').then(function (o) { return Date.now() + (o.val() || 0); }, function () { return Date.now(); });
   }
 
   /* ---------- host ---------- */
@@ -1069,7 +1080,7 @@ window.__A=function(p){return window.__ASSETS[p]||p;};
       .then(function (r) {
         if (!r.committed) { if (tries < 6) return openRoom(tries + 1); throw new Error('no free code'); }
         S.role = 'host'; S.live = true;
-        ref.onDisconnect().remove();
+        armAway();
         watchNet();
         listen(room('s'), 'child_added', function (snap) {
           var n = parseInt(snap.key, 10); if (!(n >= 1 && n <= SEATS)) return;
@@ -1101,8 +1112,9 @@ window.__A=function(p){return window.__ASSETS[p]||p;};
   }
   function joinRoom(code) {
     S.code = code;
-    return room('h').once('value').then(function (h) {
-      if (!h.exists()) { var e = new Error('noroom'); e.why = 'noroom'; throw e; }
+    return Promise.all([room('h').once('value'), room('g').once('value'), serverNow()]).then(function (r) {
+      var h = r[0], g = r[1].val(), now = r[2];
+      if (!h.exists() || (typeof g === 'number' && now - g > STALE_MS)) { var e = new Error('noroom'); e.why = 'noroom'; throw e; }
       return takeSeat(1);
     }).then(function (n) {
       S.role = 'friend'; S.slot = n; S.live = true;
@@ -1118,8 +1130,14 @@ window.__A=function(p){return window.__ASSETS[p]||p;};
         if (snap.exists()) { seen = true; return; }
         if (seen && S.live) { stopAll(); emit({ type: 'closed' }); }
       });
-      listen(room('h'), 'value', function (snap) {           // the host left: the room is gone
+      listen(room('h'), 'value', function (snap) {           // the host closed the room
         if (!snap.exists() && S.live) { stopAll(); room('s/' + n).remove(); emit({ type: 'closed' }); }
+      });
+      listen(room('g'), 'value', function (snap) {           // the host's page went away: wait for it
+        clearTimeout(S.awayT);
+        if (snap.exists() && S.live) S.awayT = setTimeout(function () {
+          if (S.live) { var c = S.code; stopAll(); db.ref(ROOT + '/' + c + '/s/' + n).remove(); emit({ type: 'closed' }); }
+        }, AWAY_MS);
       });
       emit({ type: 'connected' });
       log('joined', S.code, 'seat', n);
@@ -1162,7 +1180,7 @@ window.__A=function(p){return window.__ASSETS[p]||p;};
       var role = S.role, code = S.code, slot = S.slot;
       stopAll();
       try {
-        if (role === 'host') { var r = db.ref(ROOT + '/' + code); r.onDisconnect().cancel(); r.remove(); }
+        if (role === 'host') { var r = db.ref(ROOT + '/' + code); r.child('g').onDisconnect().cancel(); r.remove(); }
         else if (role === 'friend') {
           ['s/', 'u/', 'd/'].forEach(function (p) { var x = db.ref(ROOT + '/' + code + '/' + p + slot); x.onDisconnect().cancel(); x.remove(); });
         }
