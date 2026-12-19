@@ -1188,8 +1188,29 @@ window.__A=function(p){return window.__ASSETS[p]||p;};
       S = blank();
     }
   };
+  window.__onlineLive = function () { return !!S.live; };
+
   // Sign in early so the first Host/Join is quick; a failure here is retried on Host/Join.
   try { init(); } catch (e) { }
+})();
+
+/* Refresh protection for the web build.
+   1) Turn off pull-to-refresh, the usual accidental refresh on phones.
+   2) Ask the browser to confirm leaving while a room or a game is open.
+      Browsers show their own wording for this ("Reload site?" / "Leave site?");
+      iPhone Safari does not show it at all. */
+(function () {
+  try { var st = document.createElement('style'); st.textContent = 'html,body{overscroll-behavior-y:contain}'; document.head.appendChild(st); } catch (e) { }
+  var SAFE = ['profiles', 'home', 'compare', 'end'];
+  function busy() {
+    if (window.__onlineLive && window.__onlineLive()) return true;
+    var open = [].filter.call(document.querySelectorAll('#app > section[id]'), function (x) { return !x.classList.contains('hidden'); })[0];
+    return !!open && SAFE.indexOf(open.id) < 0;
+  }
+  window.addEventListener('beforeunload', function (e) {
+    if (!busy()) return;
+    e.preventDefault(); e.returnValue = ''; return '';
+  });
 })();
 
 </script>
